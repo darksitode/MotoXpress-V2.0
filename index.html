@@ -831,7 +831,7 @@
         .customer-status-copy p { margin:0; color:#AAB9CC; font-size:11px; line-height:1.45; }
         .tracking-actions { display:flex; gap:8px; flex-wrap:wrap; }
         .tracking-actions button { flex:1; min-width:130px; border:0; border-radius:10px; padding:11px 12px; color:#fff; font-size:12px; font-weight:800; cursor:pointer; }
-        #startTrackingBtn { background:#1687FF; } #finishTripBtn { background:#168A61; }
+        #startTrackingBtn { background:#1687FF; } #stopSharingBtn { background:#168A61; }
         .sos-fab { position:fixed; left:16px; bottom:calc(18px + env(safe-area-inset-bottom,0px)); z-index:295; width:58px; height:58px; border:2px solid #fff; border-radius:50%; background:#D92D3A; color:#fff; font-size:16px; font-weight:900; box-shadow:0 8px 24px rgba(217,45,58,.4); cursor:pointer; }
         .sos-info { padding:12px; border:1px solid #63313B; border-radius:11px; background:rgba(217,45,58,.10); color:#F5C8CD; font-size:12px; line-height:1.5; margin-bottom:14px; }
         .sos-field { margin-bottom:13px; } .sos-field label { display:block; margin-bottom:6px; font-size:12px; font-weight:700; color:var(--text-secondary); }
@@ -1413,10 +1413,10 @@ body, .app-container { background: var(--bg-dark); color: var(--text-primary); }
                 <h3 id="trackingTitle">Seguimiento de la moto</h3>
                 <p id="driverLiveStatus">Cuando el conductor inicie el viaje, vas a ver su ubicación en el mapa automáticamente.</p>
                 <h3 style="margin-top:14px;">Tu ubicación (opcional)</h3>
-                <p id="trackingStatus">También podés activar tu propio GPS si necesitás compartir tu ubicación.</p>
+                <p id="trackingStatus">Si activás esta opción, el conductor asignado podrá ver tu ubicación en su mapa mientras el viaje esté en curso. Podés dejar de compartir cuando quieras sin finalizar el viaje.</p>
                 <div class="tracking-actions">
                     <button type="button" id="startTrackingBtn">Compartir mi ubicación</button>
-                    <button type="button" id="finishTripBtn" style="display:none;">Dejar de compartir</button>
+                    <button type="button" id="stopSharingBtn" style="display:none;">Dejar de compartir</button>
                 </div>
             </section>
 
@@ -1749,6 +1749,13 @@ body, .app-container { background: var(--bg-dark); color: var(--text-primary); }
         let trackingWatchId = null;
         let trackingActive = false;
         let lastLivePosition = null;
+        let customerTrackingToken = null;
+        let customerRideStatus = 'pending';
+        let customerLocationSendTimer = null;
+        let customerLocationLastSentAt = 0;
+        let customerLocationPending = null;
+        let customerLocationSendBusy = false;
+        let customerLocationInFlight = null;
         let modoActual = 'viaje';
         let paqueteTamano = '';
         let paqueteFragil = false;
@@ -2641,6 +2648,7 @@ function estaAbierto() {
             };
             const copy = states[status] || ['Estado actualizado', 'Estamos consultando el estado de tu solicitud.'];
             card.dataset.state = status || 'pending';
+            customerRideStatus = status || 'pending';
             title.textContent = copy[0];
             message.textContent = copy[1];
         }
@@ -2674,6 +2682,7 @@ function estaAbierto() {
                             ? 'El conductor no podrá realizar este viaje.'
                             : 'Cuando el conductor inicie el viaje, vas a ver su ubicación en el mapa automáticamente.';
                 }
+                if (row.ride_status === 'completed' && trackingActive) stopTripTracking(false, 'El viaje finalizó. El GPS del cliente se detuvo.');
                 if (['rejected', 'completed'].includes(row.ride_status) && customerStatusPoll) {
                     window.clearInterval(customerStatusPoll);
                     customerStatusPoll = null;
@@ -2686,6 +2695,7 @@ function estaAbierto() {
         function startCustomerRideStatusTracking(token) {
             if (!token || !motoXpressSupabase) return;
             const panel = document.getElementById('tripTrackingPanel');
+            customerTrackingToken = token;
             panel.style.display = 'block';
             if (customerStatusPoll) window.clearInterval(customerStatusPoll);
             const url = new URL(window.location.href);
@@ -2918,54 +2928,127 @@ function estaAbierto() {
             }, { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 });
         });
 
-        // ===== SEGUIMIENTO GPS DURANTE EL VIAJE =====
+        // ===== UBICACIÓN DEL CLIENTE COMPARTIDA CON EL CONDUCTOR =====
         const trackingPanel = document.getElementById('tripTrackingPanel');
         const trackingStatus = document.getElementById('trackingStatus');
         const startTrackingBtn = document.getElementById('startTrackingBtn');
-        const finishTripBtn = document.getElementById('finishTripBtn');
-        function stopTripTracking() {
+        const stopSharingBtn = document.getElementById('stopSharingBtn');
+
+        async function sendCustomerLocation(point) {
+            if (!customerTrackingToken || !trackingActive || !point || customerLocationSendBusy) return;
+            customerLocationSendBusy = true;
+            customerLocationLastSentAt = Date.now();
+            try {
+                customerLocationInFlight = motoXpressSupabase.rpc('motoxpress_customer_update_location', {
+                    p_tracking_token: customerTrackingToken,
+                    p_lat: point.lat,
+                    p_lng: point.lng,
+                    p_accuracy_m: Number.isFinite(point.accuracy) ? point.accuracy : null
+                });
+                const { error } = await customerLocationInFlight;
+                if (error) throw error;
+                trackingStatus.textContent = 'Ubicación compartida con el conductor asignado. Se actualiza automáticamente mientras el viaje siga en curso.';
+            } catch (error) {
+                console.warn('[MotoXpress] No se pudo compartir la ubicación:', error);
+                trackingStatus.textContent = 'El GPS está activo, pero no se pudo enviar la ubicación. Revisá tu conexión.';
+            } finally {
+                customerLocationSendBusy = false;
+                customerLocationInFlight = null;
+                if (customerLocationPending && trackingActive) {
+                    const pending = customerLocationPending;
+                    customerLocationPending = null;
+                    const delay = Math.max(0, 4000 - (Date.now() - customerLocationLastSentAt));
+                    customerLocationSendTimer = window.setTimeout(() => {
+                        customerLocationSendTimer = null;
+                        sendCustomerLocation(pending);
+                    }, delay);
+                }
+            }
+        }
+
+        function queueCustomerLocation(point) {
+            customerLocationPending = point;
+            if (customerLocationSendBusy || customerLocationSendTimer !== null) return;
+            const delay = Math.max(0, 4000 - (Date.now() - customerLocationLastSentAt));
+            customerLocationSendTimer = window.setTimeout(() => {
+                customerLocationSendTimer = null;
+                const latest = customerLocationPending;
+                customerLocationPending = null;
+                if (latest) sendCustomerLocation(latest);
+            }, delay);
+        }
+
+        async function stopTripTracking(showMessage = true, statusMessage = 'Dejaste de compartir tu ubicación. Tu solicitud y el viaje siguen activos.') {
             if (trackingWatchId !== null && navigator.geolocation) navigator.geolocation.clearWatch(trackingWatchId);
             trackingWatchId = null;
             trackingActive = false;
-            finishTripBtn.style.display = 'none';
+            customerLocationPending = null;
+            if (customerLocationSendTimer !== null) window.clearTimeout(customerLocationSendTimer);
+            customerLocationSendTimer = null;
+            stopSharingBtn.style.display = 'none';
             startTrackingBtn.style.display = 'inline-block';
+            startTrackingBtn.disabled = false;
+            if (customerLocationMarker && map) { map.removeLayer(customerLocationMarker); customerLocationMarker = null; }
+            if (customerAccuracyCircle && map) { map.removeLayer(customerAccuracyCircle); customerAccuracyCircle = null; }
+            if (customerTrackingToken && motoXpressSupabase) {
+                try {
+                    if (customerLocationInFlight) {
+                        try { await customerLocationInFlight; } catch (sendError) { console.warn('[MotoXpress] Falló la última actualización GPS antes de detener el envío:', sendError); }
+                    }
+                    const { error } = await motoXpressSupabase.rpc('motoxpress_customer_stop_location', {
+                        p_tracking_token: customerTrackingToken
+                    });
+                    if (error) throw error;
+                } catch (error) {
+                    console.warn('[MotoXpress] No se pudo registrar el fin de la ubicación compartida:', error);
+                }
+            }
+            trackingStatus.textContent = statusMessage;
+            if (showMessage) showToast('Ubicación compartida detenida. El viaje continúa activo.');
         }
+
         startTrackingBtn.addEventListener('click', () => {
+            if (!motoXpressSupabase || !customerTrackingToken) {
+                showToast('No se encontró el código de seguimiento de esta solicitud. Abrí nuevamente el enlace del viaje.', 'error');
+                return;
+            }
+            if (customerRideStatus !== 'en_route') {
+                showToast('Vas a poder compartir tu ubicación cuando el conductor inicie el viaje.', 'error');
+                return;
+            }
             if (!navigator.geolocation) { showToast('Tu dispositivo no permite seguimiento GPS', 'error'); return; }
-            if (!originPos || !destPos) { showToast('Primero marcá el origen y el destino', 'error'); return; }
-            if (trackingActive) return;
+            if (trackingActive || trackingWatchId !== null) return;
+            startTrackingBtn.disabled = true;
             trackingStatus.textContent = 'Solicitando permiso de ubicación…';
             trackingWatchId = navigator.geolocation.watchPosition(position => {
                 const point = [position.coords.latitude, position.coords.longitude];
                 lastLivePosition = { lat: point[0], lng: point[1] };
                 if (!customerLocationMarker) {
-                    customerLocationMarker = L.circleMarker(point, { radius: 9, color: '#FFFFFF', weight: 3, fillColor: '#16C784', fillOpacity: 1 }).addTo(map).bindPopup('Tu ubicación en vivo');
+                    customerLocationMarker = L.circleMarker(point, { radius: 9, color: '#FFFFFF', weight: 3, fillColor: '#16C784', fillOpacity: 1 }).addTo(map).bindPopup('Tu ubicación compartida');
                 } else customerLocationMarker.setLatLng(point);
                 if (customerAccuracyCircle) customerAccuracyCircle.setLatLng(point).setRadius(Math.max(10, position.coords.accuracy || 25));
                 else customerAccuracyCircle = L.circle(point, { radius: Math.max(10, position.coords.accuracy || 25), color: '#16C784', weight: 1, fillColor: '#16C784', fillOpacity: .10 }).addTo(map);
-                trackingStatus.textContent = 'Seguimiento activo. Tu ubicación se actualiza en este mapa mientras la página permanezca abierta.';
                 if (!trackingActive) {
                     trackingActive = true;
+                    startTrackingBtn.disabled = false;
                     startTrackingBtn.style.display = 'none';
-                    finishTripBtn.style.display = 'inline-block';
+                    stopSharingBtn.style.display = 'inline-block';
                     map.setView(point, 16);
-                    showToast('Seguimiento GPS iniciado');
+                    showToast('Compartiendo ubicación con tu conductor');
                 }
+                queueCustomerLocation({ lat: point[0], lng: point[1], accuracy: position.coords.accuracy });
             }, error => {
                 trackingStatus.textContent = 'No se pudo acceder al GPS. Revisá los permisos y volvé a intentarlo.';
                 showToast(error.code === 1 ? 'Permiso de ubicación denegado' : 'No se pudo obtener GPS', 'error');
-                stopTripTracking();
+                stopTripTracking(false, 'No se pudo acceder al GPS. Revisá los permisos y volvé a intentarlo.');
             }, { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 });
+            if (trackingWatchId === null) {
+                startTrackingBtn.disabled = false;
+                trackingStatus.textContent = 'No se pudo iniciar el GPS. Intentá nuevamente.';
+            }
         });
-        finishTripBtn.addEventListener('click', () => {
-            stopTripTracking();
-            trackingPanel.style.display = 'none';
-            if (customerLocationMarker && map) { map.removeLayer(customerLocationMarker); customerLocationMarker = null; }
-            if (customerAccuracyCircle && map) { map.removeLayer(customerAccuracyCircle); customerAccuracyCircle = null; }
-            ratingModal.classList.add('active');
-            document.body.style.overflow = 'hidden';
-            showToast('Viaje finalizado. Contanos cómo fue.');
-        });
+
+        stopSharingBtn.addEventListener('click', () => stopTripTracking(true));
 
         // ===== TOAST =====
         function showToast(message, type) {

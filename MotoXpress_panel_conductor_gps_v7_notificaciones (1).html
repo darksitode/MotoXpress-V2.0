@@ -43,7 +43,7 @@
 
     <div class="grid-main">
       <section class="card"><div class="section-head"><div><div class="eyebrow">Atención inmediata</div><div class="title">Solicitudes de viaje</div></div><span class="pill green">EN VIVO</span></div><div id="requests"><div class="empty">Cargando solicitudes…</div></div></section>
-      <section class="card"><div class="eyebrow">Navegación</div><div class="title">Mapa del viaje</div><div id="map"></div><div class="map-legend"><span><i class="map-key a">A</i> Punto de recogida del cliente</span><span><i class="map-key b">B</i> Destino del viaje</span></div><div class="map-note">A = dónde buscar al cliente. B = destino. Tocá «Ver en mapa» en una solicitud para mostrar ambos puntos y la ruta.</div></section>
+      <section class="card"><div class="eyebrow">Navegación</div><div class="title">Mapa del viaje</div><div id="map"></div><div class="map-legend"><span><i class="map-key a">A</i> Punto de recogida del cliente</span><span><i class="map-key b">B</i> Destino del viaje</span></div><div class="map-note">A = dónde buscar al cliente. B = destino. Tocá «Ver en mapa» para mostrar la ruta y, si el cliente la comparte, su ubicación en vivo.</div><div id="customerLocationStatus" class="map-note" aria-live="polite">La ubicación compartida del cliente aparecerá aquí al abrir un viaje.</div></section>
     </div>
 
     <section class="card"><div class="section-head"><div><div class="eyebrow">Actividad reciente</div><div class="title">Historial de viajes</div></div><button id="refreshBtn" class="secondary">Actualizar</button></div><div id="history"><div class="empty">Todavía no hay viajes registrados.</div></div></section>
@@ -63,6 +63,7 @@ const supabaseReady=!!(window.supabase&&typeof window.supabase.createClient==='f
 const db=supabaseReady?window.supabase.createClient(SUPABASE_URL,SUPABASE_KEY):null;
 let currentUser=null, realtime=null, map=null, markers=[], routeLayer=null, rides=[], historyRides=[];
 let realtimeLoadQueue=Promise.resolve();
+let customerLocationChannel=null, customerLiveMarker=null, customerAccuracyCircle=null, selectedRideId=null, customerLocationLatestAt=0, customerLocationLastRow=null;
 let driverGpsWatchId=null, driverGpsRideId=null, driverGpsLastSentAt=0;
 let driverGpsPendingPosition=null, driverGpsSending=false, driverGpsTimer=null, driverGpsBlockedRideId=null;
 let pushRegistration=null, pushSubscription=null, pushBusy=false, pushStored=false;
@@ -71,23 +72,90 @@ const money=n=>new Intl.NumberFormat('es-AR',{style:'currency',currency:'ARS',ma
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const statusLabel={pending:'Pendiente',accepted:'Aceptado',en_route:'En curso',completed:'Completado',rejected:'Rechazado',cancelled:'Cancelado'};
 function initMap(){if(map)return;map=L.map('map',{zoomControl:true}).setView([-24.3826,-65.4076],14);L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(map);setTimeout(()=>map.invalidateSize(),250)}
-function clearMap(){markers.forEach(m=>map.removeLayer(m));markers=[];if(routeLayer){map.removeLayer(routeLayer);routeLayer=null}}
+function clearMap(){markers.forEach(m=>map.removeLayer(m));markers=[];if(routeLayer){map.removeLayer(routeLayer);routeLayer=null}if(customerLiveMarker){map.removeLayer(customerLiveMarker);customerLiveMarker=null}if(customerAccuracyCircle){map.removeLayer(customerAccuracyCircle);customerAccuracyCircle=null}customerLocationLatestAt=0}
 function pointIcon(letter,kind){return L.divIcon({className:'mx-point',html:`<span class="map-key ${kind}">${letter}</span>`,iconSize:[29,29],iconAnchor:[14,14],popupAnchor:[0,-14]})}
+function setCustomerLocationStatus(message,active=false){
+  const el=$('customerLocationStatus');
+  if(!el)return;
+  el.textContent=message;
+  el.style.color=active?'#6ff0bf':'#9aabc0';
+}
+function refreshCustomerLocationFreshness(){
+  const row=customerLocationLastRow;
+  if(!row||!row.is_sharing||!row.updated_at)return;
+  const updatedAt=new Date(row.updated_at);
+  const age=Math.max(0,Math.floor((Date.now()-updatedAt.getTime())/1000));
+  const time=updatedAt.toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  const accuracy=Number(row.accuracy_m);
+  setCustomerLocationStatus(age>30?`Última ubicación del cliente: ${time} (hace ${age} s). Esperando actualización…`:`Cliente en vivo · ubicación actualizada ${time}${Number.isFinite(accuracy)&&accuracy>0?` · precisión aprox. ${Math.round(accuracy)} m`:''}.`,age<=30);
+}
+function renderCustomerLocation(row){
+  if(!row||row.ride_id!==selectedRideId)return;
+  const updatedAt=row.updated_at?new Date(row.updated_at):null;
+  const stamp=updatedAt&&!Number.isNaN(updatedAt.getTime())?updatedAt.getTime():0;
+  if(stamp&&stamp<customerLocationLatestAt)return;
+  if(stamp)customerLocationLatestAt=stamp;
+  customerLocationLastRow=row;
+  if(!row.is_sharing){
+    customerLocationLastRow=null;
+    if(customerLiveMarker){map.removeLayer(customerLiveMarker);customerLiveMarker=null}
+    if(customerAccuracyCircle){map.removeLayer(customerAccuracyCircle);customerAccuracyCircle=null}
+    setCustomerLocationStatus('El cliente dejó de compartir su ubicación. El viaje sigue en curso.');
+    return;
+  }
+  const lat=Number(row.lat),lng=Number(row.lng);
+  if(!Number.isFinite(lat)||!Number.isFinite(lng)||lat < -90||lat > 90||lng < -180||lng > 180)return;
+  const point=[lat,lng];
+  if(!customerLiveMarker){
+    customerLiveMarker=L.circleMarker(point,{radius:10,color:'#fff',weight:3,fillColor:'#F4B942',fillOpacity:1}).addTo(map).bindPopup('<b>Cliente</b><br>Ubicación compartida en vivo');
+  }else customerLiveMarker.setLatLng(point);
+  if(!map.getBounds().contains(point))map.panTo(point,{animate:true,duration:.5});
+  const accuracy=Number(row.accuracy_m);
+  if(Number.isFinite(accuracy)&&accuracy>0){
+    if(customerAccuracyCircle)customerAccuracyCircle.setLatLng(point).setRadius(Math.max(10,accuracy));
+    else customerAccuracyCircle=L.circle(point,{radius:Math.max(10,accuracy),color:'#F4B942',weight:1,fillColor:'#F4B942',fillOpacity:.10}).addTo(map);
+  }else if(customerAccuracyCircle){map.removeLayer(customerAccuracyCircle);customerAccuracyCircle=null}
+  refreshCustomerLocationFreshness();
+}
+async function watchCustomerLocation(rideId){
+  if(customerLocationChannel){await db.removeChannel(customerLocationChannel);customerLocationChannel=null}
+  selectedRideId=rideId;
+  customerLocationLatestAt=0;
+  customerLocationLastRow=null;
+  if(customerLiveMarker){map.removeLayer(customerLiveMarker);customerLiveMarker=null}
+  if(customerAccuracyCircle){map.removeLayer(customerAccuracyCircle);customerAccuracyCircle=null}
+  setCustomerLocationStatus('Consultando si el cliente comparte su ubicación…');
+  customerLocationChannel=db.channel('customer-location-'+rideId)
+    .on('postgres_changes',{event:'*',schema:'public',table:'customer_live_locations',filter:'ride_id=eq.'+rideId},payload=>{
+      const row=payload.new&&Object.keys(payload.new).length?payload.new:null;
+      if(row)renderCustomerLocation(row);
+    })
+    .subscribe((status)=>{
+      if(status==='CHANNEL_ERROR'||status==='TIMED_OUT')setCustomerLocationStatus('No se pudo conectar al seguimiento de ubicación del cliente.');
+    });
+  const {data,error}=await db.from('customer_live_locations').select('ride_id,lat,lng,accuracy_m,is_sharing,updated_at').eq('ride_id',rideId).maybeSingle();
+  if(error){console.warn('[MotoXpress] No se pudo consultar la ubicación del cliente:',error);setCustomerLocationStatus('No se pudo consultar la ubicación compartida del cliente.');return}
+  if(selectedRideId!==rideId)return;
+  if(data)renderCustomerLocation(data);
+  else setCustomerLocationStatus('El cliente todavía no está compartiendo su ubicación.');
+}
 async function showRideMap(r){
   initMap();clearMap();
   const hasA=r.origin_lat!==null&&r.origin_lat!==undefined&&r.origin_lng!==null&&r.origin_lng!==undefined&&Number.isFinite(Number(r.origin_lat))&&Number.isFinite(Number(r.origin_lng));
   const hasB=r.destination_lat!==null&&r.destination_lat!==undefined&&r.destination_lng!==null&&r.destination_lng!==undefined&&Number.isFinite(Number(r.destination_lat))&&Number.isFinite(Number(r.destination_lng));
-  if(!hasA||!hasB){map.setView([-24.3826,-65.4076],14);return}
+  if(!hasA||!hasB){map.setView([-24.3826,-65.4076],14);await watchCustomerLocation(r.id);return}
   const a=[Number(r.origin_lat),Number(r.origin_lng)],b=[Number(r.destination_lat),Number(r.destination_lng)];
   markers.push(L.marker(a,{icon:pointIcon('A','a')}).addTo(map).bindPopup('<b>A · Punto de recogida</b><br>'+esc(r.origin_label||'Ubicación del cliente')));
   markers.push(L.marker(b,{icon:pointIcon('B','b')}).addTo(map).bindPopup('<b>B · Destino</b><br>'+esc(r.destination_label||'Destino')));
   map.fitBounds([a,b],{padding:[35,35]});
+  await watchCustomerLocation(r.id);
   try{
     const url=`https://router.project-osrm.org/route/v1/driving/${a[1]},${a[0]};${b[1]},${b[0]}?overview=full&geometries=geojson`;
     const res=await fetch(url);if(!res.ok)throw new Error('Error de ruta '+res.status);
     const data=await res.json();
-    if(data.routes?.[0]){routeLayer=L.geoJSON(data.routes[0].geometry,{style:{color:'#1688ff',weight:6,opacity:.9}}).addTo(map);map.fitBounds(routeLayer.getBounds(),{padding:[30,30]})}
+    if(data.routes?.[0]){routeLayer=L.geoJSON(data.routes[0].geometry,{style:{color:'#1688ff',weight:6,opacity:.9}}).addTo(map);const bounds=routeLayer.getBounds();if(customerLiveMarker)bounds.extend(customerLiveMarker.getLatLng());map.fitBounds(bounds,{padding:[30,30]})}
   }catch(e){console.warn('No se pudo cargar la ruta',e)}
+  if(customerLiveMarker&&!map.getBounds().contains(customerLiveMarker.getLatLng()))map.fitBounds(L.latLngBounds([a,b,customerLiveMarker.getLatLng()]),{padding:[35,35]});
 }
 function rideCard(r){const status=r.status||'pending';const badge=status==='pending'?'yellow':status==='completed'?'green':status==='rejected'||status==='cancelled'?'red':'';let buttons='';if(status==='pending')buttons=`<button class="success" data-act="accept" data-id="${r.id}">Aceptar</button><button class="danger" data-act="reject" data-id="${r.id}">Rechazar</button>`;if(status==='accepted')buttons=`<button class="primary" data-act="start" data-id="${r.id}">Iniciar viaje</button>`;if(status==='en_route')buttons=`<button class="success" data-act="complete" data-id="${r.id}">Finalizar viaje</button>`;return `<article class="ride"><div class="ride-top"><span class="pill ${badge}">${esc(statusLabel[status]||status)}</span><span class="price">${money(r.quoted_amount)}</span></div><h3>${esc(r.customer_name||'Cliente')}</h3><div class="muted small">${esc(r.customer_phone||'')} · ${new Date(r.created_at).toLocaleString('es-AR')}</div><div class="route"><div class="point"><i class="dot"></i><span><b>Desde:</b> ${esc(r.origin_label)}</span></div><div class="point"><i class="dot end"></i><span><b>Hasta:</b> ${esc(r.destination_label)}</span></div></div><div class="muted small">${esc(r.service_type||'viaje')}${r.distance_km?` · ${Number(r.distance_km).toFixed(1)} km`:''}${r.duration_minutes?` · ${r.duration_minutes} min`:''}</div><div class="actions"><button class="secondary" data-act="map" data-id="${r.id}">Ver en mapa</button>${buttons}</div></article>`}
 function render(){
@@ -331,6 +399,7 @@ async function enterSession(session){
   $('connection').textContent='Conectando en vivo…';
   $('connection').className='pill yellow';
   initMap();
+  if(!window.customerLocationFreshnessTimer)window.customerLocationFreshnessTimer=window.setInterval(refreshCustomerLocationFreshness,5000);
   if(realtime){await db.removeChannel(realtime);realtime=null;}
   realtimeLoadQueue=Promise.resolve();
   realtime=db.channel('driver-ride-requests')
@@ -356,7 +425,7 @@ async function enterSession(session){
   await loadRides();
 }
 $('loginBtn').addEventListener('click',async()=>{const email=$('email').value.trim(),password=$('password').value;$('loginError').textContent='';if(!db){$('loginError').textContent='No se pudo cargar el servicio de acceso. Revisá tu conexión a internet o abrí el panel en Brave/Chrome sin bloqueadores y volvé a intentar.';return}if(!email||!password){$('loginError').textContent='Ingresá tu correo y contraseña.';return}$('loginBtn').disabled=true;$('loginBtn').textContent='INGRESANDO…';try{const {data,error}=await db.auth.signInWithPassword({email,password});if(error)throw error;await enterSession(data.session)}catch(e){$('loginError').textContent=e.message||'No se pudo iniciar sesión.'}finally{$('loginBtn').disabled=false;$('loginBtn').textContent='ENTRAR AL PANEL'}});
-$('logoutBtn').addEventListener('click',async()=>{stopDriverGpsTracking('GPS del viaje: detenido al cerrar sesión');await removePushOnLogout();if(realtime){await db.removeChannel(realtime);realtime=null}await db.auth.signOut();currentUser=null;rides=[];historyToday=[];historyRides=[];$('dashboard').classList.add('hidden');$('loginCard').classList.remove('hidden');$('password').value=''});
+$('logoutBtn').addEventListener('click',async()=>{stopDriverGpsTracking('GPS del viaje: detenido al cerrar sesión');await removePushOnLogout();if(customerLocationChannel){await db.removeChannel(customerLocationChannel);customerLocationChannel=null}selectedRideId=null;customerLocationLastRow=null;if(window.customerLocationFreshnessTimer){clearInterval(window.customerLocationFreshnessTimer);window.customerLocationFreshnessTimer=null}if(realtime){await db.removeChannel(realtime);realtime=null}await db.auth.signOut();currentUser=null;rides=[];historyToday=[];historyRides=[];$('dashboard').classList.add('hidden');$('loginCard').classList.remove('hidden');$('password').value=''});
 $('refreshBtn').addEventListener('click',()=>loadRides().catch(e=>alert(e.message)));
 if(db){db.auth.getSession().then(async({data})=>{if(data.session){try{await enterSession(data.session)}catch(e){$('loginError').textContent=e.message}}}).catch(e=>console.error('[MotoXpress] No se pudo recuperar la sesión:',e));}else{$('loginError').textContent='No se pudo cargar el servicio de acceso. Revisá tu conexión a internet y recargá el panel.'}
 $('clock').textContent=new Date().toLocaleDateString('es-AR',{weekday:'short',day:'2-digit',month:'short'});setInterval(()=>{$('clock').textContent=new Date().toLocaleTimeString('es-AR',{hour:'2-digit',minute:'2-digit'})},30000);
